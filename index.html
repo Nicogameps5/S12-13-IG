@@ -1,0 +1,821 @@
+<!DOCTYPE html>
+<html lang="es">
+  <head>
+    <title>WebXR Streetball VR</title>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, user-scalable=no"
+    />
+    <style>
+      body {
+        margin: 0;
+        overflow: hidden;
+      }
+    </style>
+    <script
+      src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r126/three.js"
+      crossorigin="anonymous"
+    ></script>
+  </head>
+
+  <body>
+    <script type="module">
+      // Importación de utilidades WebXR, modelos de mandos y cargador FBX
+      import { VRButton } from "https://unpkg.com/three@0.126.0/examples/jsm/webxr/VRButton.js";
+      import { XRControllerModelFactory } from "https://unpkg.com/three@0.126.0/examples/jsm/webxr/XRControllerModelFactory.js";
+      import { FBXLoader } from "https://unpkg.com/three@0.126.0/examples/jsm/loaders/FBXLoader.js";
+
+      // Variables globales de escena, jugador y elementos interactivos
+      let camera, scene, renderer;
+      let userRig, controllerL, controllerR, sphereR;
+      let floor = [];
+      let buttons = [];
+
+      // Constantes de dimensiones y posiciones de la pista, balón y aro
+      const BALL_RADIUS = 0.14;
+      const BALL_START = new THREE.Vector3(0.35, 1.05, -0.45);
+      const HOOP_POS = new THREE.Vector3(0, 2.55, -3.15);
+      const HOOP_RADIUS = 0.32;
+      const GRAB_RADIUS = 0.22;
+
+      // Estado del balón y variables de física
+      let ball, rackMesh;
+      let ballVel = new THREE.Vector3();
+      let isHoldingBall = false;
+      let isBallActive = false;
+      let scoredThisShot = false;
+      let groundTimer = 0;
+
+      // Vectores para calcular la velocidad de la mano al lanzar en gafas VR
+      const prevHandPos = new THREE.Vector3();
+      const currHandPos = new THREE.Vector3();
+      const handVelocity = new THREE.Vector3();
+      const smoothedHandVel = new THREE.Vector3();
+      let hasPrevHandPos = false;
+
+      // Variables de puntuación, modo contrarreloj, marcador 3D y audio
+      let score = 0;
+      let shots = 0;
+      let isTimedMode = false;
+      let timeLeft = 60;
+      let lastSecondInt = 60;
+      let scoreboardMesh, rimMesh;
+      let audioCtx = null;
+      const clock = new THREE.Clock();
+
+      // Inicialización secuencial de motor, escenario y jugador
+      initConfiguration();
+      initScene();
+      initPlayer();
+
+      // 1. Configuración base de escena, entorno, cámara y renderizador WebXR
+      function initConfiguration() {
+        const container = document.createElement("div");
+        document.body.appendChild(container);
+
+        // Escena con niebla exponencial para dar profundidad
+        scene = new THREE.Scene();
+        scene.fog = new THREE.FogExp2(0x94a3b8, 0.012);
+
+        // Esfera envolvente 360° para el cielo
+        const textureLoader = new THREE.TextureLoader();
+        const textureSky = textureLoader.load("https://h6qcvv.csb.app/sky.jpg");
+        const sky = new THREE.Mesh(
+          new THREE.SphereGeometry(35, 32, 32),
+          new THREE.MeshBasicMaterial({
+            map: textureSky,
+            side: THREE.DoubleSide,
+          })
+        );
+        scene.add(sky);
+
+        // Plano del suelo con textura procedural de cancha y recepción de sombras
+        const plane = new THREE.Mesh(
+          new THREE.PlaneGeometry(40, 40),
+          new THREE.MeshStandardMaterial({
+            map: createCourtTexture(),
+            roughness: 0.85,
+          })
+        );
+        plane.rotation.set(-Math.PI / 2, 0, 0);
+        plane.receiveShadow = true;
+        scene.add(plane);
+        floor = [plane];
+
+        // Cámara en perspectiva a la altura de los ojos
+        camera = new THREE.PerspectiveCamera(
+          70,
+          window.innerWidth / window.innerHeight,
+          0.01,
+          50
+        );
+        camera.position.set(0, 1.6, 0.5);
+
+        // Renderizador WebGL con soporte de sombras y WebXR activo
+        renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+        renderer.setPixelRatio(window.devicePixelRatio);
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.shadowMap.enabled = true;
+        renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+        renderer.xr.enabled = true;
+        container.appendChild(renderer.domElement);
+
+        // Botón de acceso a realidad virtual y arranque del bucle de animación
+        document.body.appendChild(VRButton.createButton(renderer));
+        renderer.setAnimationLoop(render);
+
+        // Adaptación al cambiar el tamaño de la ventana
+        window.addEventListener("resize", () => {
+          camera.aspect = window.innerWidth / window.innerHeight;
+          camera.updateProjectionMatrix();
+          renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+      }
+
+      // 2. Iluminación y construcción de todos los elementos de la escena
+      function initScene() {
+        // Luz ambiental hemisférica (cielo y suelo)
+        const light = new THREE.HemisphereLight(0xffffbb, 0x1e293b, 0.9);
+        light.position.set(0.5, 2, 0.25);
+        scene.add(light);
+
+        // Luz direccional principal con proyección de sombras
+        const dirLight = new THREE.DirectionalLight(0xffffff, 0.85);
+        dirLight.position.set(5, 10, 6);
+        dirLight.castShadow = true;
+        dirLight.shadow.mapSize.width = 1024;
+        dirLight.shadow.mapSize.height = 1024;
+        dirLight.shadow.camera.near = 0.5;
+        dirLight.shadow.camera.far = 25;
+        const d = 7;
+        dirLight.shadow.camera.left = -d;
+        dirLight.shadow.camera.right = d;
+        dirLight.shadow.camera.top = d;
+        dirLight.shadow.camera.bottom = -d;
+        scene.add(dirLight);
+
+        buildHoop();
+        buildBallAndRack();
+        buildScoreboardAndButtons();
+        buildEnvironmentProps();
+      }
+
+      // Construcción de la estructura de la canasta (poste, tablero, aro y red)
+      function buildHoop() {
+        // Poste metálico trasero
+        const poleMat = new THREE.MeshStandardMaterial({
+          color: 0x334155,
+          metalness: 0.7,
+          roughness: 0.3,
+        });
+        const pole = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.08, 0.1, 3.2, 16),
+          poleMat
+        );
+        pole.position.set(0, 1.6, -3.75);
+        pole.castShadow = true;
+        pole.receiveShadow = true;
+        scene.add(pole);
+
+        // Tablero con textura procedural
+        const board = new THREE.Mesh(
+          new THREE.BoxGeometry(1.8, 1.1, 0.08),
+          new THREE.MeshStandardMaterial({
+            map: createBackboardTexture(),
+            roughness: 0.25,
+          })
+        );
+        board.position.set(0, 2.85, -3.55);
+        board.castShadow = true;
+        board.receiveShadow = true;
+        scene.add(board);
+
+        // Aro toroidal naranja
+        const rimMat = new THREE.MeshStandardMaterial({
+          color: 0xff4500,
+          emissive: 0x330d00,
+          roughness: 0.3,
+          metalness: 0.5,
+        });
+        rimMesh = new THREE.Mesh(
+          new THREE.TorusGeometry(HOOP_RADIUS, 0.025, 16, 32),
+          rimMat
+        );
+        rimMesh.rotation.x = Math.PI / 2;
+        rimMesh.position.copy(HOOP_POS);
+        rimMesh.castShadow = true;
+        scene.add(rimMesh);
+
+        // Red cilíndrica semitransparente en modo wireframe
+        const net = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.3, 0.2, 0.42, 16, 4, true),
+          new THREE.MeshBasicMaterial({
+            color: 0xffffff,
+            wireframe: true,
+            transparent: true,
+            opacity: 0.75,
+          })
+        );
+        net.position.set(HOOP_POS.x, HOOP_POS.y - 0.21, HOOP_POS.z);
+        scene.add(net);
+      }
+
+      // Creación del soporte inicial y la esfera del balón con relieve
+      function buildBallAndRack() {
+        // Pedestal cilíndrico donde reposa el balón
+        rackMesh = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.18, 0.24, 0.9, 24),
+          new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.6 })
+        );
+        rackMesh.position.set(BALL_START.x, 0.45, BALL_START.z);
+        rackMesh.castShadow = true;
+        rackMesh.receiveShadow = true;
+        scene.add(rackMesh);
+
+        // Balón con textura procedural y bumpMap para simular el cuero
+        const ballTexture = createBasketballTexture();
+        ball = new THREE.Mesh(
+          new THREE.SphereGeometry(BALL_RADIUS, 36, 36),
+          new THREE.MeshStandardMaterial({
+            map: ballTexture,
+            bumpMap: ballTexture,
+            bumpScale: 0.012,
+            roughness: 0.62,
+            metalness: 0.05,
+          })
+        );
+        ball.position.copy(BALL_START);
+        ball.castShadow = true;
+        scene.add(ball);
+      }
+
+      // Carga del modelo 3D de árbol (FBX) y clonado alrededor de la cancha
+      function buildEnvironmentProps() {
+        new FBXLoader().load(
+          "https://h6qcvv.csb.app/Tree.fbx",
+          (object) => {
+            object.scale.set(0.0045, 0.0045, 0.0045);
+            object.traverse((child) => {
+              if (child.isMesh) {
+                child.castShadow = true;
+                child.receiveShadow = true;
+              }
+            });
+
+            const treeCoords = [
+              [-7.5, 0, -6],
+              [7.5, 0, -6],
+              [-8.5, 0, 1],
+              [8.5, 0, 1],
+              [-7.0, 0, 8],
+              [7.0, 0, 8],
+              [0, 0, -10.5],
+            ];
+            treeCoords.forEach((pos) => {
+              const clone = object.clone();
+              clone.position.set(pos[0], pos[1], pos[2]);
+              scene.add(clone);
+            });
+          },
+          undefined,
+          () => {}
+        );
+      }
+
+      // Creación del marcador flotante y los botones 3D interactivos
+      function buildScoreboardAndButtons() {
+        // Panel del marcador sobre el tablero
+        const sbMat = new THREE.MeshBasicMaterial({
+          map: createScoreboardTexture(0, 0, "¡ENCESTA!", null),
+        });
+        scoreboardMesh = new THREE.Mesh(
+          new THREE.PlaneGeometry(1.75, 0.78),
+          sbMat
+        );
+        scoreboardMesh.position.set(0, 3.98, -3.5);
+        scene.add(scoreboardMesh);
+
+        // Botón 3D para devolver el balón al soporte
+        const resetBtn = new THREE.Mesh(
+          new THREE.PlaneGeometry(0.65, 0.24),
+          new THREE.MeshPhongMaterial({
+            map: createButtonTexture("PEDIR BALÓN", "#0284c7"),
+          })
+        );
+        resetBtn.position.set(-0.95, 1.45, -1.2);
+        resetBtn.rotation.y = 0.45;
+        resetBtn.name = "btn_reset_ball";
+        scene.add(resetBtn);
+        buttons.push(resetBtn);
+
+        // Botón 3D para iniciar el desafío contrarreloj de 60 segundos
+        const timedBtn = new THREE.Mesh(
+          new THREE.PlaneGeometry(0.65, 0.24),
+          new THREE.MeshPhongMaterial({
+            map: createButtonTexture("MODO 60S", "#ea580c"),
+          })
+        );
+        timedBtn.position.set(-0.95, 1.15, -1.2);
+        timedBtn.rotation.y = 0.45;
+        timedBtn.name = "btn_timed_mode";
+        scene.add(timedBtn);
+        buttons.push(timedBtn);
+      }
+
+      // 3. Configuración del jugador (userRig), mandos VR y eventos de interacción
+      function initPlayer() {
+        const controllerModelFactory = new XRControllerModelFactory();
+        controllerL = renderer.xr.getControllerGrip(0);
+        controllerR = renderer.xr.getControllerGrip(1);
+
+        // Carga visual de los modelos 3D de los mandos
+        controllerL.add(
+          controllerModelFactory.createControllerModel(controllerL)
+        );
+        controllerR.add(
+          controllerModelFactory.createControllerModel(controllerR)
+        );
+
+        // Grupo contenedor que permite desplazar cámara y mandos juntos
+        userRig = new THREE.Group();
+        userRig.add(camera);
+        userRig.add(controllerL);
+        userRig.add(controllerR);
+        scene.add(userRig);
+
+        // Esfera visual en el mando derecho para indicar el radio de agarre
+        sphereR = new THREE.Mesh(
+          new THREE.SphereGeometry(GRAB_RADIUS, 20, 20),
+          new THREE.MeshPhongMaterial({
+            color: 0xffffff,
+            transparent: true,
+            opacity: 0.22,
+          })
+        );
+        controllerR.add(sphereR);
+
+        // Gatillo derecho pulsado: agarra el balón si está dentro del radio
+        controllerR.addEventListener("selectstart", () => {
+          const handPos = new THREE.Vector3();
+          controllerR.getWorldPosition(handPos);
+
+          if (handPos.distanceTo(ball.position) <= GRAB_RADIUS + BALL_RADIUS) {
+            isHoldingBall = true;
+            isBallActive = false;
+            scoredThisShot = false;
+            groundTimer = 0;
+            ballVel.set(0, 0, 0);
+            smoothedHandVel.set(0, 0, 0);
+            hasPrevHandPos = false;
+            controllerR.attach(ball);
+            playTone(300, 0.06);
+          }
+        });
+
+        // Gatillo derecho soltado: lanza el balón con impulso físico o hacia la mirada
+        controllerR.addEventListener("selectend", () => {
+          if (isHoldingBall) {
+            isHoldingBall = false;
+            isBallActive = true;
+            shots++;
+            scene.attach(ball);
+
+            if (smoothedHandVel.length() > 1.35) {
+              ballVel.copy(smoothedHandVel).multiplyScalar(1.35);
+            } else {
+              launchWithAim();
+            }
+            updateScoreboard("¡TIRO!");
+          }
+        });
+
+        // Línea láser azul en el mando izquierdo para apuntar
+        const lineGeo = new THREE.BufferGeometry().setFromPoints([
+          new THREE.Vector3(0, 0, 0),
+          new THREE.Vector3(0, 0, -25),
+        ]);
+        const line = new THREE.Line(
+          lineGeo,
+          new THREE.LineBasicMaterial({ color: 0x38bdf8 })
+        );
+        controllerL.add(line);
+
+        // Gatillo izquierdo: activa botones 3D o teletransporta por la pista
+        controllerL.addEventListener("selectstart", handleLeftRayAction);
+      }
+
+      // Lanza el balón con velocidad fija en la dirección horizontal de la mirada
+      function launchWithAim() {
+        const aimDir = new THREE.Vector3();
+        camera.getWorldDirection(aimDir);
+        aimDir.y = 0;
+        if (aimDir.lengthSq() < 0.0001) {
+          aimDir.set(0, 0, -1);
+        } else {
+          aimDir.normalize();
+        }
+
+        const forwardSpeed = 3.6;
+        const upwardSpeed = 5.75;
+        ballVel.set(
+          aimDir.x * forwardSpeed,
+          upwardSpeed,
+          aimDir.z * forwardSpeed
+        );
+      }
+
+      // Detección mediante Raycaster de clics con el láser izquierdo sobre botones o suelo
+      function handleLeftRayAction() {
+        const raycaster = new THREE.Raycaster();
+        const tempMatrix = new THREE.Matrix4();
+        tempMatrix.identity().extractRotation(controllerL.matrixWorld);
+        raycaster.ray.origin.setFromMatrixPosition(controllerL.matrixWorld);
+        raycaster.ray.direction.set(0, 0, -1).applyMatrix4(tempMatrix);
+
+        const hits = raycaster.intersectObjects(scene.children);
+        for (let i = 0; i < hits.length; i++) {
+          const hitName = hits[i].object.name;
+          if (hitName === "btn_reset_ball") {
+            resetBall(false);
+            playTone(520, 0.08);
+            return;
+          }
+          if (hitName === "btn_timed_mode") {
+            startTimedMode();
+            playTone(620, 0.12);
+            return;
+          }
+          if (floor.includes(hits[i].object)) {
+            const px = THREE.MathUtils.clamp(hits[i].point.x, -6, 6);
+            const pz = THREE.MathUtils.clamp(hits[i].point.z, -2.0, 5.5);
+            userRig.position.set(px, userRig.position.y, pz);
+            return;
+          }
+        }
+      }
+
+      // Inicia o reinicia la partida en modo contrarreloj de 60 segundos
+      function startTimedMode() {
+        isTimedMode = true;
+        timeLeft = 60;
+        lastSecondInt = 60;
+        score = 0;
+        shots = 0;
+        rackMesh.position.set(BALL_START.x, 0.45, BALL_START.z);
+        resetBall(false);
+        updateScoreboard("¡CONTRARRELOJ!");
+      }
+
+      // Devuelve el balón al soporte actual (o lo mueve a una zona aleatoria si se encesta en 60s)
+      function resetBall(moveRackRandomly = false) {
+        isHoldingBall = false;
+        isBallActive = false;
+        scoredThisShot = false;
+        groundTimer = 0;
+        ballVel.set(0, 0, 0);
+        scene.attach(ball);
+
+        if (moveRackRandomly) {
+          const randX = (Math.random() - 0.5) * 3.2;
+          const randZ = -0.5 + Math.random() * 2.5;
+          rackMesh.position.set(randX, 0.45, randZ);
+        }
+
+        ball.position.set(rackMesh.position.x, 1.05, rackMesh.position.z);
+        ball.rotation.set(0, 0, 0);
+      }
+
+      // 4. Simulación física del balón, colisiones y detección de canasta
+      function updateBallPhysics(dt) {
+        // Actualiza velocidad de la mano derecha y color de la esfera de proximidad
+        if (controllerR) {
+          controllerR.getWorldPosition(currHandPos);
+          if (hasPrevHandPos && dt > 0) {
+            handVelocity.subVectors(currHandPos, prevHandPos).divideScalar(dt);
+            smoothedHandVel.lerp(handVelocity, 0.55);
+          }
+          prevHandPos.copy(currHandPos);
+          hasPrevHandPos = true;
+
+          const dist = currHandPos.distanceTo(ball.position);
+          if (isHoldingBall || dist <= GRAB_RADIUS + BALL_RADIUS) {
+            sphereR.material.color.setHex(0x22c55e);
+            sphereR.material.opacity = 0.45;
+          } else {
+            sphereR.material.color.setHex(0xffffff);
+            sphereR.material.opacity = 0.22;
+          }
+        }
+
+        if (isHoldingBall || !isBallActive) return;
+
+        // Aplica gravedad, traslación y giro al balón en vuelo
+        ballVel.y -= 9.8 * dt;
+        ball.position.addScaledVector(ballVel, dt);
+        ball.rotation.x += ballVel.z * dt * 2.2;
+        ball.rotation.z -= ballVel.x * dt * 2.2;
+
+        // Rebote contra la superficie frontal del tablero
+        if (
+          Math.abs(ball.position.x) < 0.9 + BALL_RADIUS &&
+          ball.position.y > 2.3 - BALL_RADIUS &&
+          ball.position.y < 3.4 + BALL_RADIUS &&
+          ball.position.z - BALL_RADIUS < -3.51 &&
+          ball.position.z > -3.65 &&
+          ballVel.z < 0
+        ) {
+          ball.position.z = -3.51 + BALL_RADIUS;
+          ballVel.z = -ballVel.z * 0.58;
+          playTone(220, 0.05);
+        }
+
+        // Colisión y rebote elástico contra el borde metálico del aro
+        const dx = ball.position.x - HOOP_POS.x;
+        const dz = ball.position.z - HOOP_POS.z;
+        const horizDist = Math.hypot(dx, dz);
+        const rimTubeDist = Math.hypot(
+          horizDist - HOOP_RADIUS,
+          ball.position.y - HOOP_POS.y
+        );
+
+        if (rimTubeDist < BALL_RADIUS + 0.025 && horizDist > 0.001) {
+          const closestX = HOOP_POS.x + (dx / horizDist) * HOOP_RADIUS;
+          const closestZ = HOOP_POS.z + (dz / horizDist) * HOOP_RADIUS;
+          const normal = new THREE.Vector3(
+            ball.position.x - closestX,
+            ball.position.y - HOOP_POS.y,
+            ball.position.z - closestZ
+          ).normalize();
+
+          ball.position.addScaledVector(
+            normal,
+            BALL_RADIUS + 0.025 - rimTubeDist
+          );
+          const vDotN = ballVel.dot(normal);
+          if (vDotN < 0) {
+            ballVel.addScaledVector(normal, -1.65 * vDotN);
+            ballVel.multiplyScalar(0.82);
+            playTone(460, 0.05);
+          }
+        }
+
+        // Comprueba si el balón atraviesa el aro en caída (canasta de 2 o 3 puntos)
+        if (
+          !scoredThisShot &&
+          ballVel.y < 0 &&
+          Math.abs(ball.position.y - HOOP_POS.y) < 0.14 &&
+          horizDist < HOOP_RADIUS - 0.06
+        ) {
+          scoredThisShot = true;
+          const isTriple = userRig.position.z > 1.2;
+          const pts = isTriple ? 3 : 2;
+          score += pts;
+          updateScoreboard(isTriple ? "¡TRIPLE +3!" : "¡CANASTA +2!");
+          playTone(660, 0.12);
+          setTimeout(() => playTone(880, 0.18), 110);
+
+          rimMesh.material.emissive.setHex(0x22c55e);
+          setTimeout(() => rimMesh.material.emissive.setHex(0x330d00), 500);
+        }
+
+        // Rebote contra el suelo, fricción y retorno automático al soporte
+        if (ball.position.y <= BALL_RADIUS) {
+          ball.position.y = BALL_RADIUS;
+          if (Math.abs(ballVel.y) > 0.6) {
+            ballVel.y = Math.abs(ballVel.y) * 0.68;
+            playTone(150, 0.04);
+          } else {
+            ballVel.y = 0;
+          }
+          ballVel.x *= 0.9;
+          ballVel.z *= 0.9;
+
+          groundTimer += dt;
+          if (groundTimer > 1.0) {
+            resetBall(isTimedMode && scoredThisShot);
+          }
+        }
+      }
+
+      // Cuenta atrás y actualización de tiempo en el modo contrarreloj
+      function updateTimedMode(dt) {
+        if (!isTimedMode) return;
+        timeLeft -= dt;
+
+        if (timeLeft <= 0) {
+          timeLeft = 0;
+          isTimedMode = false;
+          updateScoreboard(`¡FIN! TOTAL: ${score}`);
+          playTone(300, 0.35);
+          return;
+        }
+
+        const currentSec = Math.ceil(timeLeft);
+        if (currentSec !== lastSecondInt) {
+          lastSecondInt = currentSec;
+          updateScoreboard(`TIEMPO: ${currentSec}s`);
+          if (currentSec <= 5) {
+            playTone(500, 0.05);
+          }
+        }
+      }
+
+      // Desplazamiento continuo mediante el joystick del mando derecho
+      function updateJoystickMovement() {
+        const session = renderer.xr.getSession();
+        if (!session) return;
+
+        for (const source of session.inputSources) {
+          if (source.gamepad && source.handedness === "right") {
+            const xAxis = source.gamepad.axes[2] || 0;
+            const yAxis = source.gamepad.axes[3] || 0;
+
+            if (Math.abs(xAxis) > 0.12 || Math.abs(yAxis) > 0.12) {
+              const speed = 0.03;
+              const moveVector = new THREE.Vector3(
+                xAxis * speed,
+                0,
+                yAxis * speed
+              );
+              const euler = new THREE.Euler(0, 0, 0, "YXZ");
+              euler.setFromQuaternion(camera.quaternion);
+              euler.x = 0;
+              euler.z = 0;
+              moveVector.applyQuaternion(
+                new THREE.Quaternion().setFromEuler(euler)
+              );
+              userRig.position.add(moveVector);
+            }
+          }
+        }
+      }
+
+      // 5. Bucle principal de renderizado por fotograma
+      function render() {
+        const dt = Math.min(clock.getDelta(), 0.05);
+        updateJoystickMovement();
+        updateTimedMode(dt);
+        updateBallPhysics(dt);
+        renderer.render(scene, camera);
+      }
+
+      // 6. Utilidades de generación procedural de texturas (Canvas 2D) y audio
+      function updateScoreboard(statusText) {
+        if (!scoreboardMesh) return;
+        scoreboardMesh.material.map.dispose();
+        scoreboardMesh.material.map = createScoreboardTexture(
+          score,
+          shots,
+          statusText,
+          isTimedMode ? Math.ceil(timeLeft) : null
+        );
+        scoreboardMesh.material.needsUpdate = true;
+      }
+
+      // Dibuja la textura del marcador digital con estado, puntos e intentos
+      function createScoreboardTexture(pts, attempts, status, timerSec) {
+        const canvas = document.createElement("canvas");
+        canvas.width = 512;
+        canvas.height = 256;
+        const ctx = canvas.getContext("2d");
+
+        ctx.fillStyle = "#0f172a";
+        ctx.fillRect(0, 0, 512, 256);
+        ctx.strokeStyle = timerSec !== null ? "#ef4444" : "#f97316";
+        ctx.lineWidth = 10;
+        ctx.strokeRect(8, 8, 496, 240);
+
+        ctx.fillStyle = "#38bdf8";
+        ctx.font = "bold 32px Arial";
+        ctx.textAlign = "center";
+        ctx.fillText(status, 256, 54);
+
+        ctx.fillStyle = "#ffffff";
+        ctx.font = "bold 74px Arial";
+        ctx.fillText(`PUNTOS: ${pts}`, 256, 142);
+
+        ctx.fillStyle = "#94a3b8";
+        ctx.font = "28px Arial";
+        const subText =
+          timerSec !== null
+            ? `Tiempo restante: ${timerSec}s | Tiros: ${attempts}`
+            : `Lanzamientos: ${attempts}`;
+        ctx.fillText(subText, 256, 210);
+
+        return new THREE.CanvasTexture(canvas);
+      }
+
+      // Dibuja la textura de los botones 3D con texto centrado
+      function createButtonTexture(text, bgColor) {
+        const canvas = document.createElement("canvas");
+        canvas.width = 512;
+        canvas.height = 200;
+        const ctx = canvas.getContext("2d");
+        ctx.fillStyle = bgColor;
+        ctx.fillRect(0, 0, 512, 200);
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 8;
+        ctx.strokeRect(6, 6, 500, 188);
+        ctx.fillStyle = "#ffffff";
+        ctx.font = "bold 52px Arial";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(text, 256, 100);
+        return new THREE.CanvasTexture(canvas);
+      }
+
+      // Dibuja la textura del tablero con borde y recuadro rojo
+      function createBackboardTexture() {
+        const canvas = document.createElement("canvas");
+        canvas.width = 512;
+        canvas.height = 320;
+        const ctx = canvas.getContext("2d");
+        ctx.fillStyle = "#f8fafc";
+        ctx.fillRect(0, 0, 512, 320);
+        ctx.strokeStyle = "#ef4444";
+        ctx.lineWidth = 14;
+        ctx.strokeRect(12, 12, 488, 296);
+        ctx.strokeRect(186, 145, 140, 110);
+        return new THREE.CanvasTexture(canvas);
+      }
+
+      // Dibuja la textura del balón con granulado y líneas negras
+      function createBasketballTexture() {
+        const canvas = document.createElement("canvas");
+        canvas.width = 1024;
+        canvas.height = 512;
+        const ctx = canvas.getContext("2d");
+
+        ctx.fillStyle = "#d9531e";
+        ctx.fillRect(0, 0, 1024, 512);
+
+        for (let i = 0; i < 14000; i++) {
+          ctx.fillStyle =
+            Math.random() > 0.5 ? "rgba(0,0,0,0.14)" : "rgba(255,210,160,0.1)";
+          ctx.fillRect(Math.random() * 1024, Math.random() * 512, 2, 2);
+        }
+
+        ctx.strokeStyle = "#171717";
+        ctx.lineWidth = 10;
+        ctx.beginPath();
+        ctx.moveTo(0, 256);
+        ctx.lineTo(1024, 256);
+        ctx.moveTo(256, 0);
+        ctx.lineTo(256, 512);
+        ctx.moveTo(768, 0);
+        ctx.lineTo(768, 512);
+        ctx.stroke();
+
+        [256, 768].forEach((cx) => {
+          ctx.beginPath();
+          ctx.ellipse(cx, 256, 170, 215, 0, 0, Math.PI * 2);
+          ctx.stroke();
+        });
+
+        return new THREE.CanvasTexture(canvas);
+      }
+
+      // Dibuja el suelo de la pista con la zona azul y el arco de triple
+      function createCourtTexture() {
+        const canvas = document.createElement("canvas");
+        canvas.width = 512;
+        canvas.height = 512;
+        const ctx = canvas.getContext("2d");
+        ctx.fillStyle = "#334155";
+        ctx.fillRect(0, 0, 512, 512);
+
+        ctx.fillStyle = "#1d4ed8";
+        ctx.fillRect(216, 160, 80, 95);
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 4;
+        ctx.strokeRect(216, 160, 80, 95);
+
+        ctx.beginPath();
+        ctx.arc(256, 215, 110, 0, Math.PI, false);
+        ctx.stroke();
+        return new THREE.CanvasTexture(canvas);
+      }
+
+      // Sintetiza efectos de sonido con la Web Audio API
+      function playTone(freq, duration = 0.08) {
+        if (!audioCtx) {
+          audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        }
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.type = "triangle";
+        osc.frequency.setValueAtTime(freq, audioCtx.currentTime);
+        gain.gain.setValueAtTime(0.14, audioCtx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(
+          0.001,
+          audioCtx.currentTime + duration
+        );
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        osc.start();
+        osc.stop(audioCtx.currentTime + duration);
+      }
+    </script>
+  </body>
+</html>
