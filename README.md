@@ -6,6 +6,7 @@
 
 Aplicación interactiva de realidad virtual (WebVR) desarrollada con **Three.js (r126)** y la API nativa **WebXR** que simula una cancha de baloncesto callejero. Permite agarrar y lanzar el balón, desplazarse por la pista mediante rayo láser o joystick, y competir en un modo contrarreloj de 60 segundos.
 
+Enlace al Codesandbox: https://codesandbox.io/p/sandbox/semana-12-13-ig-cwhqyy?file=%2Findex.html
 
 ## Cómo se ha desarrollado
 
